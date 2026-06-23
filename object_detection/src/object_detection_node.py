@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import os
 import rclpy
+import rclpy.clock
+import rclpy.duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 import numpy as np
@@ -15,6 +17,8 @@ from sensor_msgs.msg import Image, CompressedImage, PointCloud2, CameraInfo, Poi
 from geometry_msgs.msg import PoseArray, Pose, Quaternion
 from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformListener, TransformException
+import tf2_geometry_msgs
+from geometry_msgs.msg import PointStamped
 from scipy.spatial.transform import Rotation
 
 from object_detection_msgs.msg import (
@@ -82,6 +86,8 @@ class ObjectDetectionNode(Node):
                 ("cluster_selection_epsilon", 0.08),
                 ("max_object_depth", 0.25),
                 ("classes", [40, 41, 42]),
+                ("optical_frame_override", ""),
+                ("world_frame", "dlio_odom"),
             ],
         )
 
@@ -115,6 +121,8 @@ class ObjectDetectionNode(Node):
         )
 
         self.marker_pub = self.create_publisher(MarkerArray, "object_markers", 10)
+        self.object_world_pose_pub = self.create_publisher(PoseArray, "object_world_positions", 10)
+        self.object_world_info_pub = self.create_publisher(ObjectDetectionInfoArray, "object_world_info", 10)
 
         # ---------- Setup subscribers ----------
         qos_profile = QoSProfile(
@@ -203,6 +211,7 @@ class ObjectDetectionNode(Node):
         # ---------- Initialize components ----------
         self.image_reader = CvBridge()
         self.image_info_received = False
+        self.D = None
 
         self.get_logger().info(
             "[ObjectDetection Node] Object Detector initilization done."
@@ -227,9 +236,11 @@ class ObjectDetectionNode(Node):
         K = np.array(msg.k, dtype=np.float64).reshape(3, 3)
 
         if check_validity_image_info(K, w, h):
+            self.D = np.array(msg.d, dtype=np.float64)
             self.point_projector.set_intrinsic_params(K, [w, h])
             self.object_localizer.set_intrinsic_camera_param(K)
-            self.optical_frame_id = msg.header.frame_id
+            override = self.get_parameter("optical_frame_override").value
+            self.optical_frame_id = override if override else msg.header.frame_id
             self.get_logger().info(
                 "[ObjectDetection Node] Image info is set! Detection will start..."
             )
@@ -276,6 +287,8 @@ class ObjectDetectionNode(Node):
                 cv_image = self.image_reader.compressed_imgmsg_to_cv2(image_msg, "bgr8")
             else:
                 cv_image = self.image_reader.imgmsg_to_cv2(image_msg, "bgr8")
+            if self.D is not None and np.any(self.D != 0):
+                cv_image = cv2.undistort(cv_image, self.point_projector.K, self.D)
 
             point_cloud_xyz = pointcloud2_to_xyz_array(lidar_msg)
             # Validate point cloud data
@@ -546,6 +559,47 @@ class ObjectDetectionNode(Node):
             # Attach the accumulated projected lidar points to the annotation.
             if points_annotation.points:
                 image_annotations.points.append(points_annotation)
+
+            # Transform poses to world frame and publish
+            world_frame = self.get_parameter("world_frame").value
+            try:
+                t_world = self.tf_buffer.lookup_transform(
+                    world_frame,
+                    self.optical_frame_id,
+                    rclpy.time.Time(clock_type=rclpy.clock.ClockType.ROS_TIME),
+                )
+                world_pose_array = PoseArray()
+                world_pose_array.header.stamp = image_msg.header.stamp
+                world_pose_array.header.frame_id = world_frame
+                world_info_array = ObjectDetectionInfoArray(header=Header(
+                    stamp=image_msg.header.stamp,
+                    frame_id=world_frame,
+                ))
+                for i, pose in enumerate(object_pose_array.poses):
+                    pt = PointStamped()
+                    pt.header.frame_id = self.optical_frame_id
+                    pt.point.x = pose.position.x
+                    pt.point.y = pose.position.y
+                    pt.point.z = pose.position.z
+                    pt_world = tf2_geometry_msgs.do_transform_point(pt, t_world)
+                    world_pose = Pose()
+                    world_pose.position.x = pt_world.point.x
+                    world_pose.position.y = pt_world.point.y
+                    world_pose.position.z = pt_world.point.z
+                    world_pose.orientation = Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)
+                    world_pose_array.poses.append(world_pose)
+                    world_info = ObjectDetectionInfo()
+                    world_info.class_id = object_info_array.info[i].class_id
+                    world_info.id = object_info_array.info[i].id
+                    world_info.confidence = object_info_array.info[i].confidence
+                    world_info.position.x = pt_world.point.x
+                    world_info.position.y = pt_world.point.y
+                    world_info.position.z = pt_world.point.z
+                    world_info_array.info.append(world_info)
+                self.object_world_pose_pub.publish(world_pose_array)
+                self.object_world_info_pub.publish(world_info_array)
+            except TransformException as ex:
+                self.get_logger().warn(f"Could not transform to world frame: {ex}", throttle_duration_sec=5.0)
 
             # Publish results
             self.marker_pub.publish(marker_array)

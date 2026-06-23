@@ -8,7 +8,7 @@
   ros__parameters:
     # --- detection / projection ---
     model_method: "hdbscan"
-    confident: 0.5                     # detection score threshold
+    confident: 0.7                     # detection score threshold
     iou: 0.1                           # NMS IoU threshold (sim overrides to 0.0)
     project_object_points_to_image: true
     project_all_points_to_image: false
