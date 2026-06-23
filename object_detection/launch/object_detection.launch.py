@@ -82,7 +82,7 @@ def generate_launch_description():
                     # --- deployment-specific (override the shared config) ---
                     {
                         "camera_topic": PathJoinSubstitution(
-                            [LaunchConfiguration("input_camera_name"), "image_raw"]
+                            [LaunchConfiguration("input_camera_name"), "image_rect"]
                         )
                     },
                     {

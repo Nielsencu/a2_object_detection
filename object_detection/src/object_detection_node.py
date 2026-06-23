@@ -215,7 +215,9 @@ class ObjectDetectionNode(Node):
         """Handle camera info message"""
         h = msg.height
         w = msg.width
-        K = np.array(msg.k, dtype=np.float64).reshape(3, 3)
+
+        P = np.array(msg.p, dtype=np.float64).reshape(3, 4)
+        K = P[:, :3]
 
         if check_validity_image_info(K, w, h):
             self.point_projector.set_intrinsic_params(K, [w, h])
