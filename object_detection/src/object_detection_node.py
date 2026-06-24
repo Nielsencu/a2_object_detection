@@ -59,9 +59,12 @@ class ObjectDetectionNode(Node):
                 ("camera_info_topic", "/rgb_camera/camera_info"),
                 ("lidar_topic", "/rslidar/points"),
                 ("object_detection_pose_topic", "object_poses"),
+                ("object_detection_map_pose_topic", "object_positions_map"),
+                ("map_frame", "map"),
                 ("object_detection_output_image_topic", "detections_in_image"),
                 ("object_detection_point_clouds_topic", "detection_point_clouds"),
                 ("object_detection_info_topic", "detection_info"),
+                ("object_detection_map_info_topic", "detection_info_map"),
                 ("image_annotations_topic", "detection_annotations"),
                 ("camera_lidar_sync_queue_size", 10),
                 ("camera_lidar_sync_slop", 0.05),
@@ -71,6 +74,7 @@ class ObjectDetectionNode(Node):
                 ("device", "cpu"),
                 ("confident", 0.4),
                 ("iou", 0.1),
+                ("multiple_instance", True),
                 ("model_method", "hdbscan"),
                 ("ground_percentage", 25),
                 ("bb_contract_percentage", 10),
@@ -80,13 +84,19 @@ class ObjectDetectionNode(Node):
                 ("min_cluster_size", 5),
                 ("cluster_selection_epsilon", 0.08),
                 ("max_object_depth", 0.25),
-                ("classes", [40, 41, 42]),
+                ("classes", [11, 24, 25, 39, 74]),
             ],
         )
 
         # ---------- Setup publishers ----------
         self.object_pose_pub = self.create_publisher(
             PoseArray, self.get_parameter("object_detection_pose_topic").value, 10
+        )
+
+        self.object_map_pose_pub = self.create_publisher(
+            PoseArray,
+            self.get_parameter("object_detection_map_pose_topic").value,
+            10,
         )
 
         self.object_detection_img_pub = self.create_publisher(
@@ -102,6 +112,12 @@ class ObjectDetectionNode(Node):
         self.detection_info_pub = self.create_publisher(
             ObjectDetectionInfoArray,
             self.get_parameter("object_detection_info_topic").value,
+            10,
+        )
+
+        self.detection_map_info_pub = self.create_publisher(
+            ObjectDetectionInfoArray,
+            self.get_parameter("object_detection_map_info_topic").value,
             10,
         )
 
@@ -160,7 +176,7 @@ class ObjectDetectionNode(Node):
                 "iou": self.get_parameter("iou").value,
                 "checkpoint": None,
                 "classes": self.get_parameter("classes").value,
-                "multiple_instance": False,
+                "multiple_instance": self.get_parameter("multiple_instance").value,
             },
         )
 
@@ -278,7 +294,7 @@ class ObjectDetectionNode(Node):
                 t = self.tf_buffer.lookup_transform(
                     self.optical_frame_id,
                     lidar_msg.header.frame_id,
-                    rclpy.time.Time()
+                    rclpy.time.Time(),
                 )
             except TransformException as ex:
                 self.get_logger().info(f'Could not transform points from {lidar_msg.header.frame_id} to {self.optical_frame_id}: {ex}')
@@ -331,6 +347,39 @@ class ObjectDetectionNode(Node):
             object_pose_array = PoseArray(header=header)
             object_info_array = ObjectDetectionInfoArray(header=header)
             point_cloud_array = PointCloudArray(header=header)
+
+            # Resolve camera -> map using the latest available TF. Keep the
+            # camera-frame outputs alive if global localization is unavailable.
+            map_frame = self.get_parameter("map_frame").value
+            map_header = Header(stamp=image_msg.header.stamp, frame_id=map_frame)
+            object_map_pose_array = PoseArray(header=map_header)
+            object_map_info_array = ObjectDetectionInfoArray(header=map_header)
+            map_transform = None
+            map_rotation = None
+            map_translation = None
+            try:
+                map_transform = self.tf_buffer.lookup_transform(
+                    map_frame,
+                    self.optical_frame_id,
+                    rclpy.time.Time(),
+                )
+                map_translation = np.array([
+                    map_transform.transform.translation.x,
+                    map_transform.transform.translation.y,
+                    map_transform.transform.translation.z,
+                ])
+                map_quaternion = [
+                    map_transform.transform.rotation.x,
+                    map_transform.transform.rotation.y,
+                    map_transform.transform.rotation.z,
+                    map_transform.transform.rotation.w,
+                ]
+                map_rotation = Rotation.from_quat(map_quaternion).as_matrix()
+            except TransformException as ex:
+                self.get_logger().warn(
+                    f"Could not transform detections from {self.optical_frame_id} "
+                    f"to {map_frame}: {ex}", throttle_duration_sec=5.0
+                )
             # Foxglove image annotations: one LINE_LOOP box + text per detection,
             # plus a single POINTS annotation accumulating projected lidar points.
             image_annotations = ImageAnnotations()
@@ -350,6 +399,7 @@ class ObjectDetectionNode(Node):
 
             # Populate messages
             for i, obj in enumerate(object_list):
+                position_map = None
                 # Create pose
                 object_pose = Pose()
                 object_pose.position.x = float(obj.pos[0])
@@ -357,6 +407,19 @@ class ObjectDetectionNode(Node):
                 object_pose.position.z = float(obj.pos[2])
                 object_pose.orientation = Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)
                 object_pose_array.poses.append(object_pose)
+
+                # Invalid lidar localizations use estimation_type="none" and
+                # position z=-1; do not insert them into the global map output.
+                if map_transform is not None and obj.estimation_type != "none":
+                    position_map = map_rotation @ np.asarray(obj.pos) + map_translation
+                    map_pose = Pose()
+                    map_pose.position.x = float(position_map[0])
+                    map_pose.position.y = float(position_map[1])
+                    map_pose.position.z = float(position_map[2])
+                    map_pose.orientation = Quaternion(
+                        x=0.0, y=0.0, z=0.0, w=1.0
+                    )
+                    object_map_pose_array.poses.append(map_pose)
 
                 # Create detection info
                 object_information = ObjectDetectionInfo()
@@ -385,6 +448,22 @@ class ObjectDetectionNode(Node):
                     object_detection_result["ymax"][i]
                 )
                 object_info_array.info.append(object_information)
+
+                # Preserve detection metadata while replacing only its position.
+                if position_map is not None:
+                    map_information = ObjectDetectionInfo()
+                    map_information.class_id = object_information.class_id
+                    map_information.id = object_information.id
+                    map_information.position.x = float(position_map[0])
+                    map_information.position.y = float(position_map[1])
+                    map_information.position.z = float(position_map[2])
+                    map_information.pose_estimation_type = object_information.pose_estimation_type
+                    map_information.confidence = object_information.confidence
+                    map_information.bounding_box_min_x = object_information.bounding_box_min_x
+                    map_information.bounding_box_min_y = object_information.bounding_box_min_y
+                    map_information.bounding_box_max_x = object_information.bounding_box_max_x
+                    map_information.bounding_box_max_y = object_information.bounding_box_max_y
+                    object_map_info_array.info.append(map_information)
 
                 # Bounding-box pixel coords + label, used by the Foxglove annotation.
                 xmin = int(object_detection_result["xmin"][i])
@@ -533,6 +612,9 @@ class ObjectDetectionNode(Node):
             # Publish results
             self.marker_pub.publish(marker_array)
             self.object_pose_pub.publish(object_pose_array)
+            if map_transform is not None:
+                self.object_map_pose_pub.publish(object_map_pose_array)
+                self.detection_map_info_pub.publish(object_map_info_array)
             self.detection_info_pub.publish(object_info_array)
             self.image_annotations_pub.publish(image_annotations)
             self.object_point_clouds_pub.publish(point_cloud_array)

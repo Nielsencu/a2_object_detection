@@ -20,6 +20,7 @@
   <depend>foxglove_msgs</depend>
   <depend>cv_bridge</depend>
   <depend>message_filters</depend>
+  <depend>object_detection_msgs</depend>
 
 
   <export>

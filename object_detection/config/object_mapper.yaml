@@ -1,0 +1,5 @@
+/**:
+  ros__parameters:
+    input_topic: "detection_info_map"
+    output_topic: "object_map"
+    marker_topic: "object_map_markers"

@@ -43,8 +43,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "object_detection_classes",
-            default_value="[39]",
-            description="List of the ids of classes for detection (COCO dataset)",
+            default_value="[11,24,25,39,74]",
+            description="Target classes: stop sign, backpack, umbrella, bottle, clock",
         ),
         DeclareLaunchArgument(
             "model_dir_path",
@@ -87,6 +87,9 @@ def generate_launch_description():
     config_file = PathJoinSubstitution(
         [FindPackageShare("object_detection"), "config", "object_detection.yaml"]
     )
+    mapper_config_file = PathJoinSubstitution(
+        [FindPackageShare("object_detection"), "config", "object_mapper.yaml"]
+    )
 
     # Object detection node
     object_detection_group = GroupAction(
@@ -121,6 +124,19 @@ def generate_launch_description():
         ]
     )
 
+    object_mapper_group = GroupAction(
+        [
+            Node(
+                package="object_detection",
+                executable="object_mapper_node.py",
+                name="object_mapper",
+                output="screen",
+                parameters=[mapper_config_file, {"use_sim_time": False}],
+            )
+        ]
+    )
+
     return LaunchDescription(
-        declared_arguments + [debayer_image_group, object_detection_group]
+        declared_arguments
+        + [debayer_image_group, object_detection_group, object_mapper_group]
     )

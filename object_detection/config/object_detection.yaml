@@ -10,6 +10,7 @@
     model_method: "hdbscan"
     confident: 0.5                     # detection score threshold
     iou: 0.1                           # NMS IoU threshold (sim overrides to 0.0)
+    multiple_instance: true            # localize every detected instance per class
     project_object_points_to_image: true
     project_all_points_to_image: false
     camera_lidar_sync_queue_size: 10
@@ -33,7 +34,10 @@
 
     # --- output topic names ---
     object_detection_pose_topic: "object_positions"
+    object_detection_map_pose_topic: "object_positions_map"
+    map_frame: "map"
     object_detection_output_image_topic: "detections_in_image"
     object_detection_point_clouds_topic: "detection_point_clouds"
     object_detection_info_topic: "detection_info"
+    object_detection_map_info_topic: "detection_info_map"
     image_annotations_topic: "detection_annotations"
