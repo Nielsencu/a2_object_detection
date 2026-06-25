@@ -43,8 +43,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "object_detection_classes",
-            default_value="[11,24,25,39,74]",
-            description="Target classes: stop sign, backpack, umbrella, bottle, clock",
+            default_value="[11,24,25,74]",
+            description="Target classes: stop sign, backpack, umbrella, clock",
         ),
         DeclareLaunchArgument(
             "model_dir_path",
