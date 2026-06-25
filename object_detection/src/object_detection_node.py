@@ -2,6 +2,7 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
+from collections import deque
 import numpy as np
 from sensor_msgs_py import point_cloud2
 import time
@@ -11,6 +12,7 @@ from numpy.lib.recfunctions import unstructured_to_structured
 from cv_bridge import CvBridge
 from message_filters import ApproximateTimeSynchronizer, Subscriber
 from sensor_msgs.msg import Image, PointCloud2, CameraInfo, PointField
+from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseArray, Pose, Quaternion
 from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformListener, TransformException
@@ -66,7 +68,11 @@ class ObjectDetectionNode(Node):
                 ("object_detection_info_topic", "detection_info"),
                 ("object_detection_map_info_topic", "detection_info_map"),
                 ("image_annotations_topic", "detection_annotations"),
-                ("camera_lidar_sync_queue_size", 10),
+                ("state_estimation_topic", "/state_estimation"),
+                ("state_buffer_duration", 2.0),
+                ("state_sync_tolerance", 0.2),
+                ("base_frame", "base_link"),
+                ("camera_lidar_sync_queue_size", 1),
                 ("camera_lidar_sync_slop", 0.05),
                 ("architecture", "yolo"),
                 ("model", "yolov5n6"),
@@ -132,19 +138,29 @@ class ObjectDetectionNode(Node):
         self.marker_pub = self.create_publisher(MarkerArray, "object_markers", 10)
 
         # ---------- Setup subscribers ----------
-        qos_profile = QoSProfile(
+        camera_qos_profile = QoSProfile(
+            reliability=QoSReliabilityPolicy.RELIABLE,
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        lidar_qos_profile = QoSProfile(
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
             history=QoSHistoryPolicy.KEEP_LAST,
-            depth=10,
+            depth=1,
         )
 
         camera_topic = self.get_parameter("camera_topic").value
-        self.camera_sub = Subscriber(self, Image, camera_topic)
+        self.camera_sub = Subscriber(
+            self,
+            Image,
+            camera_topic,
+            qos_profile=camera_qos_profile,
+        )
         self.lidar_sub = Subscriber(
             self,
             PointCloud2,
             self.get_parameter("lidar_topic").value,
-            qos_profile=qos_profile,
+            qos_profile=lidar_qos_profile,
         )
 
         # ---------- Setup synchronizer ----------
@@ -155,12 +171,30 @@ class ObjectDetectionNode(Node):
         )
         self.synchronizer.registerCallback(self.sync_callback)
 
+        # Keep recent map -> base_link estimates so every image can retain the
+        # robot pose that existed before YOLO inference introduced latency.
+        self.state_buffer = deque()
+        self.state_buffer_duration = float(
+            self.get_parameter("state_buffer_duration").value
+        )
+        self.state_sync_tolerance = float(
+            self.get_parameter("state_sync_tolerance").value
+        )
+        self.state_estimation_sub = self.create_subscription(
+            Odometry,
+            self.get_parameter("state_estimation_topic").value,
+            self.state_estimation_callback,
+            100,
+        )
+
         # ---------- Config Directory ----------
         self.config_dir = join(get_package_share_directory("object_detection"), "cfg")
 
         # ---------- Setup TF ----------
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.base_camera_rotation = None
+        self.base_camera_translation = None
 
         # ---------- Setup PointProjector ----------
         self.point_projector = PointProjector(self)
@@ -248,6 +282,73 @@ class ObjectDetectionNode(Node):
                 " ------------------ camera_info not valid ------------------------"
             )
 
+    @staticmethod
+    def stamp_nanoseconds(stamp) -> int:
+        return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+    def state_estimation_callback(self, msg: Odometry) -> None:
+        stamp_ns = self.stamp_nanoseconds(msg.header.stamp)
+        self.state_buffer.append((stamp_ns, msg))
+
+        cutoff_ns = stamp_ns - int(self.state_buffer_duration * 1e9)
+        while self.state_buffer and self.state_buffer[0][0] < cutoff_ns:
+            self.state_buffer.popleft()
+
+    def closest_state_estimation(self, image_stamp):
+        if not self.state_buffer:
+            return None, None
+
+        image_ns = self.stamp_nanoseconds(image_stamp)
+        state_ns, state_msg = min(
+            self.state_buffer,
+            key=lambda state: abs(state[0] - image_ns),
+        )
+        time_difference = abs(state_ns - image_ns) * 1e-9
+        if time_difference > self.state_sync_tolerance:
+            return None, time_difference
+
+        map_frame = self.get_parameter("map_frame").value.lstrip("/")
+        base_frame = self.get_parameter("base_frame").value.lstrip("/")
+        if (
+            state_msg.header.frame_id.lstrip("/") != map_frame
+            or state_msg.child_frame_id.lstrip("/") != base_frame
+        ):
+            self.get_logger().warn(
+                "Ignoring /state_estimation with frame chain "
+                f"{state_msg.header.frame_id} -> {state_msg.child_frame_id}; "
+                f"expected {map_frame} -> {base_frame}",
+                throttle_duration_sec=5.0,
+            )
+            return None, time_difference
+
+        return state_msg, time_difference
+
+    def get_base_camera_transform(self):
+        if self.base_camera_rotation is not None:
+            return self.base_camera_rotation, self.base_camera_translation
+
+        base_frame = self.get_parameter("base_frame").value
+        transform = self.tf_buffer.lookup_transform(
+            base_frame,
+            self.optical_frame_id,
+            rclpy.time.Time(),
+        )
+        quaternion = [
+            transform.transform.rotation.x,
+            transform.transform.rotation.y,
+            transform.transform.rotation.z,
+            transform.transform.rotation.w,
+        ]
+        self.base_camera_rotation = Rotation.from_quat(quaternion).as_matrix()
+        self.base_camera_translation = np.array(
+            [
+                transform.transform.translation.x,
+                transform.transform.translation.y,
+                transform.transform.translation.z,
+            ]
+        )
+        return self.base_camera_rotation, self.base_camera_translation
+
     def sync_callback(self, image_msg, lidar_msg):
         """Synchronized callback for image and point cloud"""
         if not self.image_info_received:
@@ -271,6 +372,26 @@ class ObjectDetectionNode(Node):
                 "[ObjectDetection Node] Lidar message is empty. Object detecion is on hold."
             )
             return
+
+        # Snapshot the state associated with the image timestamp before YOLO.
+        selected_state, state_time_difference = self.closest_state_estimation(
+            image_msg.header.stamp
+        )
+        if selected_state is None:
+            difference_text = (
+                "no buffered state"
+                if state_time_difference is None
+                else f"closest state differs by {state_time_difference:.3f}s"
+            )
+            self.get_logger().warn(
+                f"Skipping image: {difference_text}",
+                throttle_duration_sec=5.0,
+            )
+            return
+        self.get_logger().debug(
+            "Saved state_estimation "
+            f"{state_time_difference:.3f}s from the image timestamp"
+        )
 
         try:
             # Read message
@@ -348,37 +469,46 @@ class ObjectDetectionNode(Node):
             object_info_array = ObjectDetectionInfoArray(header=header)
             point_cloud_array = PointCloudArray(header=header)
 
-            # Resolve camera -> map using the latest available TF. Keep the
-            # camera-frame outputs alive if global localization is unavailable.
+            # Compose the saved map -> base pose with the static base -> camera
+            # mounting transform. YOLO latency cannot change selected_state.
             map_frame = self.get_parameter("map_frame").value
             map_header = Header(stamp=image_msg.header.stamp, frame_id=map_frame)
             object_map_pose_array = PoseArray(header=map_header)
             object_map_info_array = ObjectDetectionInfoArray(header=map_header)
-            map_transform = None
+            map_transform_available = False
             map_rotation = None
             map_translation = None
             try:
-                map_transform = self.tf_buffer.lookup_transform(
-                    map_frame,
-                    self.optical_frame_id,
-                    rclpy.time.Time(),
+                base_camera_rotation, base_camera_translation = (
+                    self.get_base_camera_transform()
                 )
-                map_translation = np.array([
-                    map_transform.transform.translation.x,
-                    map_transform.transform.translation.y,
-                    map_transform.transform.translation.z,
+                state_pose = selected_state.pose.pose
+                state_translation = np.array([
+                    state_pose.position.x,
+                    state_pose.position.y,
+                    state_pose.position.z,
                 ])
-                map_quaternion = [
-                    map_transform.transform.rotation.x,
-                    map_transform.transform.rotation.y,
-                    map_transform.transform.rotation.z,
-                    map_transform.transform.rotation.w,
+                state_quaternion = [
+                    state_pose.orientation.x,
+                    state_pose.orientation.y,
+                    state_pose.orientation.z,
+                    state_pose.orientation.w,
                 ]
-                map_rotation = Rotation.from_quat(map_quaternion).as_matrix()
-            except TransformException as ex:
+                state_rotation = Rotation.from_quat(
+                    state_quaternion
+                ).as_matrix()
+
+                map_rotation = state_rotation @ base_camera_rotation
+                map_translation = (
+                    state_rotation @ base_camera_translation
+                    + state_translation
+                )
+                map_transform_available = True
+            except (TransformException, ValueError) as ex:
                 self.get_logger().warn(
-                    f"Could not transform detections from {self.optical_frame_id} "
-                    f"to {map_frame}: {ex}", throttle_duration_sec=5.0
+                    f"Could not compose saved state with "
+                    f"{self.optical_frame_id} -> {map_frame}: {ex}",
+                    throttle_duration_sec=5.0,
                 )
             # Foxglove image annotations: one LINE_LOOP box + text per detection,
             # plus a single POINTS annotation accumulating projected lidar points.
@@ -410,7 +540,7 @@ class ObjectDetectionNode(Node):
 
                 # Invalid lidar localizations use estimation_type="none" and
                 # position z=-1; do not insert them into the global map output.
-                if map_transform is not None and obj.estimation_type != "none":
+                if map_transform_available and obj.estimation_type != "none":
                     position_map = map_rotation @ np.asarray(obj.pos) + map_translation
                     map_pose = Pose()
                     map_pose.position.x = float(position_map[0])
@@ -612,7 +742,7 @@ class ObjectDetectionNode(Node):
             # Publish results
             self.marker_pub.publish(marker_array)
             self.object_pose_pub.publish(object_pose_array)
-            if map_transform is not None:
+            if map_transform_available:
                 self.object_map_pose_pub.publish(object_map_pose_array)
                 self.detection_map_info_pub.publish(object_map_info_array)
             self.detection_info_pub.publish(object_info_array)

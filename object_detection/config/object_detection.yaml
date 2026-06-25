@@ -13,8 +13,14 @@
     multiple_instance: true            # localize every detected instance per class
     project_object_points_to_image: true
     project_all_points_to_image: false
-    camera_lidar_sync_queue_size: 10
+    camera_lidar_sync_queue_size: 1
     camera_lidar_sync_slop: 0.1
+
+    # --- image-time robot state used for camera -> map conversion ---
+    state_estimation_topic: "/state_estimation"
+    state_buffer_duration: 2.0
+    state_sync_tolerance: 0.2
+    base_frame: "base_link"
 
     # --- ground filter ---
     ground_percentage: 25
